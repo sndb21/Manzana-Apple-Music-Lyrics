@@ -2,7 +2,7 @@ import re
 import json
 import requests
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
 
@@ -73,16 +73,37 @@ class AppleMusic(object):
         if not accessToken:
             logger.info("Fetching access token from web...")
 
-            response = requests.get('https://music.apple.com/us/browse')
+            fetchHeaders = HEADERS.copy()
+            fetchHeaders.pop('accept-encoding', None)
+
+            response = requests.get('https://music.apple.com/us/browse', headers=fetchHeaders)
             if response.status_code != 200:
                 logger.error("Failed to get music.apple.com! Please re-try...", 1)
 
-            indexJs = re.search('(?<=index)(.*?)(?=\.js")', response.text).group(1)
-            response = requests.get(f'https://music.apple.com/assets/index{indexJs}.js')
-            if response.status_code != 200:
-                logger.error("Failed to get js library! Please re-try...", 1)
+            scripts = re.findall(
+                r'<script[^>]+src=["\']([^"\']+\.js[^"\']*)["\']',
+                response.text
+            )
+            scripts = list(dict.fromkeys(scripts))
+            scripts.sort(key=lambda src: 0 if "/assets/index" in src else 1)
 
-            accessToken = re.search('(?=eyJh)(.*?)(?=")', response.text).group(1)
+            for script in scripts:
+                scriptUrl = urljoin(response.url, script)
+                response = requests.get(scriptUrl, headers=fetchHeaders)
+                if response.status_code != 200:
+                    continue
+
+                match = re.search(
+                    r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',
+                    response.text
+                )
+                if match:
+                    accessToken = match.group(0)
+                    break
+
+            if not accessToken:
+                logger.error("Failed to get access token! Please re-try...", 1)
+
             self.__cache.set("accessToken", accessToken)
         else:
             logger.info("Checking access token found in cache...")
@@ -95,11 +116,11 @@ class AppleMusic(object):
 
             response = self.__session.get("https://amp-api.music.apple.com/v1/catalog/us/songs/1450330685")
 
-            if response.text == "":
+            if response.status_code != 200 or response.text == "":
                 logger.info("Access token found in cache is expired!")
 
-                self.__cache.delete("access_token")
-                self.__accessToken()
+                self.__cache.delete("accessToken")
+                return self.__accessToken()
         
         self.__session.headers.update(
             {
